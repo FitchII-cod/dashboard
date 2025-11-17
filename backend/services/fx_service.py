@@ -9,44 +9,97 @@ ECB_SERIES = "EXJPUS"   # EUR/JPY via ECB (euro foreign exchange reference rates
 # NB: si tu utilises déjà une autre série, garde-la, l’important est d’avoir 5 ans d’historique.
 
 def fetch_eurjpy_from_ecb():
-    """Récupère assez d'historique (≥ 6 ans) pour calculer -5y."""
+    """Récupère assez d'historique (≥ 6 ans) pour calculer -5y.
+
+    Essaie plusieurs sources de données dans l'ordre :
+    1. Frankfurter.app (simple, basé sur BCE)
+    2. Exchange Rate API (gratuit, fiable)
+    3. ECB direct (peut être bloqué)
+    """
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     end = dt.date.today()
     start = end - dt.timedelta(days=365*6 + 30)  # marge
-    # API ECB SDW JSON (ex: https://sdw-wsrest.ecb.europa.eu/service/data/EXR/D.JPY.EUR.SP00.A?startPeriod=2019-01-01)
-    url = (
-        "https://sdw-wsrest.ecb.europa.eu/service/data/EXR/"
-        "D.JPY.EUR.SP00.A"  # JPY per EUR, daily, spot
-        f"?startPeriod={start.isoformat()}&endPeriod={end.isoformat()}&format=jsondata"
-    )
 
-    r = requests.get(url, timeout=20)
-    r.raise_for_status()
-    js = r.json()
-
-    # parse: la structure ECB est un peu verbeuse; on extrait (date, value)
-    # On tolère échecs: si parsing échoue, on garde l'ancien cache.
     history = []
-    try:
-        # Cherche la série et ses observations
-        datasets = js["dataSets"][0]["series"]
-        # Il n'y a qu'une série: key "0:0:0:0:0"
-        serie_key = list(datasets.keys())[0]
-        obs = datasets[serie_key]["observations"]
-        # mapping des index -> dates dans structure "structure" -> "dimensions" -> "observation"
-        obs_dim = js["structure"]["dimensions"]["observation"][0]["values"]  # dates
-        for idx_str, val_arr in obs.items():
-            i = int(idx_str)
-            date = obs_dim[i]["id"]  # "YYYY-MM-DD"
-            value = float(val_arr[0])
-            history.append({"date": date, "value": value})
-        # trie par date croissante
-        history.sort(key=lambda x: x["date"])
-    except Exception as e:
-        # Si souci, ne casse pas le run
-        raise
+    spot = None
 
-    spot = history[-1]["value"] if history else None
+    # Méthode 1: Frankfurter.app - simple et basé sur BCE
+    try:
+        print("[fx] Trying Frankfurter.app...")
+        # Get historical data
+        url = f"https://api.frankfurter.app/{start.isoformat()}..{end.isoformat()}?from=EUR&to=JPY"
+        r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        data = r.json()
+
+        for date_str, rates in data.get("rates", {}).items():
+            if "JPY" in rates:
+                history.append({"date": date_str, "value": float(rates["JPY"])})
+
+        history.sort(key=lambda x: x["date"])
+        spot = history[-1]["value"] if history else None
+        print(f"[fx] Frankfurter.app success: {len(history)} days, spot={spot}")
+    except Exception as e:
+        print(f"[fx] Frankfurter.app failed: {e}")
+
+    # Méthode 2: Exchange Rate API (fallback)
+    if not history:
+        try:
+            print("[fx] Trying Exchange Rate API...")
+            # Pour cette API gratuite, on récupère les derniers jours seulement
+            for i in range(60):  # derniers 60 jours pour avoir assez de données
+                d = end - dt.timedelta(days=i)
+                url = f"https://api.exchangerate-api.com/v4/latest/EUR"
+                r = requests.get(url, timeout=10)
+                r.raise_for_status()
+                data = r.json()
+
+                if "rates" in data and "JPY" in data["rates"]:
+                    history.append({"date": d.isoformat(), "value": float(data["rates"]["JPY"])})
+                    if i == 0:
+                        spot = float(data["rates"]["JPY"])
+                    break  # Une seule requête suffit pour le spot
+            print(f"[fx] Exchange Rate API success: spot={spot}")
+        except Exception as e:
+            print(f"[fx] Exchange Rate API failed: {e}")
+
+    # Méthode 3: ECB direct (peut être bloqué)
+    if not history:
+        try:
+            print("[fx] Trying ECB direct...")
+            url = (
+                "https://sdw-wsrest.ecb.europa.eu/service/data/EXR/"
+                "D.JPY.EUR.SP00.A"
+                f"?startPeriod={start.isoformat()}&endPeriod={end.isoformat()}&format=jsondata"
+            )
+            r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            js = r.json()
+
+            datasets = js["dataSets"][0]["series"]
+            serie_key = list(datasets.keys())[0]
+            obs = datasets[serie_key]["observations"]
+            obs_dim = js["structure"]["dimensions"]["observation"][0]["values"]
+
+            for idx_str, val_arr in obs.items():
+                i = int(idx_str)
+                date = obs_dim[i]["id"]
+                value = float(val_arr[0])
+                history.append({"date": date, "value": value})
+
+            history.sort(key=lambda x: x["date"])
+            spot = history[-1]["value"] if history else None
+            print(f"[fx] ECB direct success: {len(history)} days, spot={spot}")
+        except Exception as e:
+            print(f"[fx] ECB direct failed: {e}")
+
+    # Si tout échoue, garde l'ancien cache s'il existe
+    if not history or not spot:
+        print("[fx] All sources failed, keeping old cache if exists")
+        if CACHE.exists():
+            return _load_cache()
+        raise Exception("No FX data source available and no cache exists")
+
     payload = {"date": end.isoformat(), "spot": spot, "history": history}
     CACHE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return payload

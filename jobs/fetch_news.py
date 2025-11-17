@@ -2,9 +2,8 @@
 from pathlib import Path
 import json, sys, datetime as dt
 from zoneinfo import ZoneInfo
-import feedparser  # installé
-# Optionnel: si tu veux aussi tester une source JSON plus tard:
 import urllib.request
+import xml.etree.ElementTree as ET
 
 # ==== chemins portables (Windows & Linux) ====
 BASE_DIR = Path(__file__).resolve().parents[1]        # racine du projet
@@ -21,28 +20,60 @@ def save_payload(payload: dict):
     print(f"[news] wrote {fname}")
 
 def try_rss(url: str):
+    """Parse RSS feed using standard library XML parser (no external dependencies)."""
     print(f"[news] fetching RSS: {url}")
-    feed = feedparser.parse(url)
-    if feed.bozo:
-        print(f"[news] RSS parse error: {getattr(feed, 'bozo_exception', '')}", file=sys.stderr)
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=10) as response:
+            xml_data = response.read()
+
+        # Parse XML
+        root = ET.fromstring(xml_data)
+
+        # Find first item (RSS 2.0 format)
+        item = root.find('.//item')
+        if item is None:
+            # Try Atom format
+            item = root.find('.//{http://www.w3.org/2005/Atom}entry')
+            if item is None:
+                print("[news] No items found in RSS feed", file=sys.stderr)
+                return None
+
+            # Atom format
+            title_elem = item.find('{http://www.w3.org/2005/Atom}title')
+            link_elem = item.find('{http://www.w3.org/2005/Atom}link')
+            summary_elem = item.find('{http://www.w3.org/2005/Atom}summary')
+            content_elem = item.find('{http://www.w3.org/2005/Atom}content')
+
+            title = title_elem.text if title_elem is not None else "—"
+            link = link_elem.get('href', '') if link_elem is not None else ""
+            lead = summary_elem.text if summary_elem is not None else ""
+            body_html = content_elem.text if content_elem is not None else lead
+        else:
+            # RSS 2.0 format
+            title_elem = item.find('title')
+            link_elem = item.find('link')
+            description_elem = item.find('description')
+            content_elem = item.find('{http://purl.org/rss/1.0/modules/content/}encoded')
+
+            title = title_elem.text if title_elem is not None else "—"
+            link = link_elem.text if link_elem is not None else ""
+            lead = description_elem.text if description_elem is not None else ""
+            body_html = content_elem.text if content_elem is not None else lead
+
+        lead = (lead or "").strip()
+        if not body_html:
+            body_html = f"<p>{lead}</p>" if lead else "<p>—</p>"
+
+        return {
+            "title": title,
+            "lead": lead,
+            "html": body_html,
+            "url": link
+        }
+    except Exception as e:
+        print(f"[news] RSS fetch/parse error: {e}", file=sys.stderr)
         return None
-    if not feed.entries:
-        print("[news] RSS empty", file=sys.stderr)
-        return None
-    e = feed.entries[0]
-    title = e.get("title") or "—"
-    link  = e.get("link") or ""
-    # summary/detail peuvent varier selon le flux
-    lead = (e.get("summary") or "").strip()
-    body_html = e.get("content", [{}])[0].get("value") if e.get("content") else lead
-    if not body_html:
-        body_html = f"<p>{lead}</p>" if lead else "<p>—</p>"
-    return {
-        "title": title,
-        "lead": lead,
-        "html": body_html,
-        "url": link
-    }
 
 def main():
     # 1) Essaye un flux RSS japonais “général”
